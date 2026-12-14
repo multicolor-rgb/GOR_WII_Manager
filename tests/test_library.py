@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import os
+import shutil
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -236,6 +238,44 @@ class LibraryExportTests(LibraryTempCase):
             self.assertEqual(volume.games()[0].disc_id, "RTPP01")
         finally:
             volume.close()
+
+    def test_failed_overwrite_restores_old_file(self) -> None:
+        LibraryExporter(self.options()).export([self.items()[0]])
+        base = os.path.join(
+            self.target, "wbfs", "Test Game [RTPP01]", "RTPP01.wbfs"
+        )
+        with open(base, "r+b") as handle:
+            handle.seek(0x10000)
+            handle.write(b"OLD-CONTENT")
+        real_move = shutil.move
+
+        def failing_move(source, destination):
+            source_text = str(source)
+            if (
+                destination == base
+                and ".gor-tmp-" in source_text
+                and ".old" not in source_text
+            ):
+                raise OSError("symulowany błąd przenoszenia")
+            return real_move(source, destination)
+
+        with mock.patch(
+            "gor_wii_manager.core.library.shutil.move", side_effect=failing_move
+        ):
+            result = LibraryExporter(
+                self.options(overwrite="replace")
+            ).export([self.items()[0]])
+        self.assertEqual(result.failed, 1)
+        self.assertTrue(os.path.isfile(base))
+        with open(base, "rb") as handle:
+            handle.seek(0x10000)
+            self.assertEqual(handle.read(len(b"OLD-CONTENT")), b"OLD-CONTENT")
+        leftovers = [
+            name
+            for name in os.listdir(os.path.dirname(base))
+            if name.startswith(".gor-tmp-")
+        ]
+        self.assertEqual(leftovers, [])
 
 
 if __name__ == "__main__":

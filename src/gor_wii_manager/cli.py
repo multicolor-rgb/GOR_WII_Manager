@@ -6,6 +6,7 @@ import argparse
 import os
 import sys
 import time
+import zipfile
 
 from .core.disc import IsoSource, open_disc_source
 from .core.convert import convert_file
@@ -136,17 +137,27 @@ def cmd_info(args) -> int:
 
 def cmd_format(args) -> int:
     if args.device:
+        from .helper import _guard_device
+
+        _guard_device(args.target)
         volume = WbfsVolume.format_device(
             args.target,
-            block_size=int(args.block_size) if args.block_size else None,
+            block_size=args.block_size,
         )
     else:
         if not args.size:
             raise SystemExit("Podaj --size dla nowego pliku WBFS")
+        if os.path.exists(args.target) and not args.force:
+            print(
+                f"Błąd: plik już istnieje: {args.target} "
+                "(użyj --force, aby nadpisać)",
+                file=sys.stderr,
+            )
+            return 1
         volume = WbfsVolume.create(
             args.target,
-            int(args.size),
-            block_size=int(args.block_size) if args.block_size else None,
+            args.size,
+            block_size=args.block_size,
             split=args.split,
         )
     print(
@@ -238,7 +249,7 @@ def cmd_extract(args) -> int:
                 volume.extract_iso(
                     entry,
                     destination,
-                    size=int(args.size) if args.size else None,
+                    size=args.size,
                     progress=_progress_printer(entry.disc_id),
                 )
             else:
@@ -246,7 +257,7 @@ def cmd_extract(args) -> int:
                     entry,
                     destination,
                     progress=_progress_printer(entry.disc_id),
-                    size=int(args.size) if args.size else None,
+                    size=args.size,
                 )
     except WbfsError as error:
         print(f"Błąd: {error}", file=sys.stderr)
@@ -516,9 +527,10 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("format", help="utwórz lub sformatuj WBFS")
     p.add_argument("target")
     p.add_argument("--size", type=parse_size, default=None)
-    p.add_argument("--block-size", type=int, default=None)
+    p.add_argument("--block-size", type=parse_size, default=None)
     p.add_argument("--split", action="store_true", help="plik dzielony .wbfs/.wbf1...")
     p.add_argument("--device", action="store_true", help="formatuj urządzenie blokowe")
+    p.add_argument("--force", action="store_true", help="nadpisz istniejący plik WBFS")
     p.set_defaults(func=cmd_format)
 
     p = sub.add_parser("import", help="dodaj obrazy ISO/GCM lub gry z innego WBFS")
@@ -538,7 +550,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("destination")
     p.add_argument("--wbfs", action="store_true")
     p.add_argument("--split", action="store_true")
-    p.add_argument("--size", type=int, default=None)
+    p.add_argument("--size", type=parse_size, default=None)
     p.set_defaults(func=cmd_extract)
 
     p = sub.add_parser("remove", help="usuń grę z napędu")
@@ -627,6 +639,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return args.func(args)
     except WbfsError as error:
+        print(f"Błąd: {error}", file=sys.stderr)
+        return 1
+    except (OSError, ValueError, zipfile.BadZipFile) as error:
         print(f"Błąd: {error}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 
 from .disc import build_usage
+from .diskio import remove_volume_files
 from .util import CancelledError, WbfsError
 from .wbfs import WbfsVolume
 from .wbfs_layout import MIN_BLOCK_SIZE, WII_SECTOR, size_for_used_blocks
@@ -97,12 +98,9 @@ def source_to_wbfs(
         try:
             volume.close()
         finally:
-            try:
-                os.unlink(destination)
-            except OSError:
-                pass
+            remove_volume_files(destination)
         raise
-    finally:
+    else:
         volume.close()
     return destination
 

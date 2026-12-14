@@ -1,3 +1,21 @@
+gor-wii-manager (0.6.3) unstable; urgency=medium
+
+  * Bezpieczna zamiana gry WBFS: nowa gra jest zapisywana przed usunięciem
+    starej, więc błąd, brak miejsca lub anulowanie nie kasują istniejącej gry.
+  * Atomowy eksport do biblioteki USB z backupem i przywracaniem starych
+    plików przy niepowodzeniu.
+  * Poprawione pliki dzielone: przycinanie przy nadpisywaniu mniejszym
+    obrazem, usuwanie nieaktualnych części, obsługa rozszerzenia .WBFS
+    oraz sprzątanie po nieudanej konwersji.
+  * Zapis ustawienia „Zastępuj istniejące gry” między uruchomieniami.
+  * Ujednolicona wersja aplikacji (0.6.3).
+  * CLI: ochrona przed nadpisaniem pliku (--force), parsowanie rozmiarów
+    z jednostkami, wspólne zabezpieczenia formatowania urządzeń.
+  * GUI: blokada odświeżania napędu podczas aktywnego zadania.
+  * Limity pobierania bazy tytułów i okładek, bezpieczne nazwy UTF-8.
+
+ -- GOR Wii Manager <wbfs@example.invalid>  Mon, 14 Dec 2026 22:53:47 +0100
+
 gor-wii-manager (0.6.2) unstable; urgency=medium
 
   * Dodano wyraźne usuwanie gier: pozycja w menu głównym i menu

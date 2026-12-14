@@ -90,7 +90,12 @@ def _guard_device(path: str) -> None:
         raise WbfsError(f"{path} nie jest urządzeniem blokowym")
     root_disk = _root_disk()
     parent = _parent_disk(path)
-    if root_disk and parent and parent == root_disk:
+    if not root_disk or not parent:
+        raise WbfsError(
+            "nie można ustalić dysku urządzenia lub dysku systemowego — "
+            "odmowa formatowania"
+        )
+    if parent == root_disk:
         raise WbfsError(
             "odmowa: to partycja dysku systemowego — nie można jej sformatować"
         )

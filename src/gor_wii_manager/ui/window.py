@@ -2112,6 +2112,13 @@ class MainWindow(Adw.ApplicationWindow):
         self._refresh_sidebar()
 
     def _action_refresh(self, _action, _param) -> None:
+        if self.current is not None and any(
+            self.current.path in job.volumes for job in self.queue.active_jobs()
+        ):
+            dialogs.show_error(
+                self, "Trwa operacja na tym napędzie — poczekaj na jej zakończenie."
+            )
+            return
         self._scanned_folders = False
         self._scan_folders_async()
         self._refresh_sidebar()

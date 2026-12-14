@@ -6,9 +6,10 @@ import json
 import os
 import shutil
 
+from .. import __version__ as APP_VERSION
+
 APP_ID = "io.github.gor.GorWiiManager"
 APP_NAME = "GOR Wii Manager"
-APP_VERSION = "0.6.2"
 
 APP_DIR_NAME = "gor-wii-manager"
 LEGACY_DIR_NAME = "wbfs-manager"
@@ -117,6 +118,7 @@ def config_dir() -> str:
 
 DEFAULTS = {
     "scrub": "remove_update",
+    "replace_duplicates": False,
     "verify_after_import": False,
     "show_covers": True,
     "auto_fetch_titles": True,

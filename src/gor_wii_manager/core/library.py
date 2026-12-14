@@ -27,6 +27,7 @@ from .util import (
     fs_type,
     is_fat,
     human_size,
+    truncate_utf8,
 )
 from . import wbfs_layout as layout
 from .wbfs import (
@@ -64,7 +65,8 @@ def sanitize_component(text: str, limit: int = 110) -> str:
     text = re.sub(r"\s+", " ", text).strip(" .")
     if not text:
         text = "Gra"
-    return text[:limit].rstrip(" .")
+    text = truncate_utf8(text[:limit], 200).rstrip(" .")
+    return text or "Gra"
 
 
 def folder_label(title: str, disc_id: str) -> str:
@@ -672,22 +674,44 @@ class LibraryExporter:
             if cancel is not None and cancel.is_set():
                 raise CancelledError("operacja anulowana")
 
-            existed = bool(planned.existing) and any(
-                os.path.exists(path) for path in planned.existing
+            existing_paths = [
+                path for path in planned.existing if os.path.exists(path)
+            ]
+            temp_files = sorted(
+                name
+                for name in os.listdir(temp_dir)
+                if os.path.isfile(os.path.join(temp_dir, name))
             )
-            if existed:
-                planned.overwritten = True
-                for path in planned.existing:
+            # Move split parts first and the base file last.
+            temp_files.sort(key=lambda name: 1 if name == planned.filename else 0)
+            backup_dir = os.path.join(temp_dir, ".old")
+            moved_old: list[tuple[str, str]] = []
+            moved_new: list[str] = []
+            try:
+                if existing_paths:
+                    os.makedirs(backup_dir, exist_ok=True)
+                    for path in existing_paths:
+                        backup = os.path.join(backup_dir, os.path.basename(path))
+                        shutil.move(path, backup)
+                        moved_old.append((path, backup))
+                for name in temp_files:
+                    destination_path = os.path.join(directory, name)
+                    shutil.move(os.path.join(temp_dir, name), destination_path)
+                    moved_new.append(destination_path)
+                if existing_paths:
+                    planned.overwritten = True
+            except BaseException:
+                for path in reversed(moved_new):
                     try:
                         os.unlink(path)
                     except OSError:
                         pass
-
-            temp_files = sorted(os.listdir(temp_dir))
-            # Move split parts first and the base file last.
-            temp_files.sort(key=lambda name: 0 if not name.endswith(planned.filename) else 1)
-            for name in temp_files:
-                shutil.move(os.path.join(temp_dir, name), os.path.join(directory, name))
+                for original, backup in reversed(moved_old):
+                    try:
+                        shutil.move(backup, original)
+                    except OSError:
+                        pass
+                raise
         finally:
             shutil.rmtree(temp_dir, ignore_errors=True)
             try:

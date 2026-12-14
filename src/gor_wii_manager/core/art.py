@@ -10,6 +10,7 @@ import urllib.request
 
 USER_AGENT = "gor-wii-manager/0.1 (+linux)"
 MISSING_MARKER_AGE = 7 * 24 * 3600
+MAX_COVER_BYTES = 16 * 1024 * 1024
 
 REGION_FOLDERS = {
     "E": "US",
@@ -99,7 +100,7 @@ def download_cover(
         request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
         try:
             with urllib.request.urlopen(request, timeout=15) as response:
-                data = response.read()
+                data = response.read(MAX_COVER_BYTES + 1)
         except urllib.error.HTTPError as error:
             if error.code != 404:
                 missing = False
@@ -107,7 +108,7 @@ def download_cover(
         except (urllib.error.URLError, TimeoutError, OSError):
             missing = False
             continue
-        if not data:
+        if not data or len(data) > MAX_COVER_BYTES:
             continue
         tmp = target + ".part"
         try:

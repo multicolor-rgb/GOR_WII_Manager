@@ -399,13 +399,17 @@ class FolderLibrary:
             return
         new_folder = os.path.join(self.gc_root, folder_label(title, game.disc_id))
         old_folder = os.path.dirname(game.path)
-        if new_folder != old_folder and not os.path.exists(new_folder):
+        if new_folder != old_folder:
+            if os.path.exists(new_folder):
+                raise WbfsError(f"folder docelowy już istnieje: {new_folder}")
             try:
                 os.rename(old_folder, new_folder)
-                game.path = os.path.join(new_folder, "game.iso")
-                game.parts = [game.path]
-            except OSError:
-                pass
+            except OSError as error:
+                raise WbfsError(
+                    f"nie można zmienić nazwy folderu gry: {error}"
+                ) from error
+            game.path = os.path.join(new_folder, "game.iso")
+            game.parts = [game.path]
         game.title = title
         self.refresh()
 

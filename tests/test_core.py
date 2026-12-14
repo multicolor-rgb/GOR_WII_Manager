@@ -2,18 +2,26 @@
 
 from __future__ import annotations
 
+import io
 import os
 import struct
 import tempfile
+import threading
 import unittest
 
+from gor_wii_manager import __version__
+from gor_wii_manager import cli
 from gor_wii_manager.core import diskio as diskio_module
 from gor_wii_manager.core import wbfs_layout as layout
+from gor_wii_manager.core.convert import source_to_wbfs
 from gor_wii_manager.core.disc import IsoSource, build_usage, parse_header
 from gor_wii_manager.core.diskio import SplitFileIO
+from gor_wii_manager.core.library import sanitize_component
+from gor_wii_manager.core.settings import APP_VERSION, Settings
 from gor_wii_manager.core.titles import TitleDB
 from gor_wii_manager.core.art import cover_urls
 from gor_wii_manager.core.util import (
+    CancelledError,
     DuplicateDiscError,
     game_filename,
     human_size,
@@ -201,6 +209,42 @@ class UtilTests(unittest.TestCase):
         self.assertTrue(urls[0].endswith("US/SMNE01.png"))
         self.assertTrue(any("/wii/cover3D/" in url for url in urls))
 
+    def test_titles_xml_parse(self) -> None:
+        database = TitleDB(tempfile.mkdtemp(), language="pl")
+        xml = (
+            "<data><game name=\"Fallback\">"
+            "<id>SMNE01</id>"
+            "<locale lang=\"EN\"><title>English</title></locale>"
+            "<locale lang=\"PL\"><title>Polski</title></locale>"
+            "</game></data>"
+        )
+        english, localized = database._parse_xml(io.BytesIO(xml.encode("utf-8")))
+        self.assertEqual(english["SMNE01"], "English")
+        self.assertEqual(localized["SMNE01"], "Polski")
+
+    def test_utf8_truncation_keeps_valid_filenames(self) -> None:
+        component = sanitize_component("😀" * 100)
+        self.assertLessEqual(len(component.encode("utf-8")), 200)
+        self.assertEqual(component, "😀" * 50)
+        filename = game_filename("😀" * 100, "RSPE01", "iso")
+        self.assertLessEqual(len(filename.encode("utf-8")), 255)
+
+    def test_version_is_consistent(self) -> None:
+        self.assertEqual(__version__, APP_VERSION)
+        self.assertRegex(APP_VERSION, r"^\d+\.\d+\.\d+$")
+
+    def test_replace_duplicates_setting_persists(self) -> None:
+        path = tempfile.mktemp(suffix=".json")
+        settings = Settings(path)
+        self.assertFalse(settings.get("replace_duplicates"))
+        settings.set("replace_duplicates", True)
+        reopened = Settings(path)
+        self.assertTrue(reopened.get("replace_duplicates"))
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
 
 class WbfsVolumeTests(TempDirTestCase):
     def make_volume(self, size: int = 64 * 1024 ** 2) -> WbfsVolume:
@@ -281,6 +325,46 @@ class WbfsVolumeTests(TempDirTestCase):
         volume.remove_game(entry.slot)
         self.assertEqual(volume.free_blocks, before)
         self.assertEqual(volume.game_count, 0)
+        volume.close()
+
+    def test_failed_replace_keeps_old_game(self) -> None:
+        iso = self.path("game.iso")
+        original = make_wii_iso(iso)
+        volume = self.make_volume()
+        with IsoSource(iso) as source:
+            entry = volume.add_disc(source, mode="all")
+        free_before = volume.free_blocks
+        cancel = threading.Event()
+        cancel.set()
+        with IsoSource(iso) as source:
+            with self.assertRaises(CancelledError):
+                volume.add_disc(source, mode="all", replace=True, cancel=cancel)
+        games = volume.games()
+        self.assertEqual(len(games), 1)
+        self.assertEqual(games[0].disc_id, entry.disc_id)
+        self.assertEqual(volume.free_blocks, free_before)
+        output = self.path("still-there.iso")
+        volume.extract_iso(games[0], output, size=len(original))
+        with open(output, "rb") as handle:
+            self.assertEqual(handle.read(), original)
+        volume.close()
+
+    def test_replace_without_extra_space_keeps_old_game(self) -> None:
+        iso = self.path("game.iso")
+        original = make_wii_iso(iso)
+        volume = self.make_volume()
+        with IsoSource(iso) as source:
+            entry = volume.add_disc(source, mode="all")
+        while volume.free_blocks > 0:
+            volume._allocate_block()
+        with IsoSource(iso) as source:
+            with self.assertRaises(Exception):
+                volume.add_disc(source, mode="all", replace=True)
+        self.assertEqual(len(volume.games()), 1)
+        output = self.path("preserved.iso")
+        volume.extract_iso(entry, output, size=len(original))
+        with open(output, "rb") as handle:
+            self.assertEqual(handle.read(), original)
         volume.close()
 
     def test_verify_and_repair_bitmap(self) -> None:
@@ -443,6 +527,90 @@ class SplitFileTests(TempDirTestCase):
 
 
 class SplitVolumeTests(TempDirTestCase):
+    def test_split_shrink_truncates_and_removes_stale_parts(self) -> None:
+        original_limit = diskio_module.SPLIT_LIMIT
+        diskio_module.SPLIT_LIMIT = 8 * 1024 * 1024
+        try:
+            path = self.path("shrink.wbfs")
+            volume = WbfsVolume.create(
+                path, 24 * 1024 ** 2, block_size=2 * 1024 ** 2, split=True
+            )
+            volume.close()
+            volume = WbfsVolume.create(
+                path, 10 * 1024 ** 2, block_size=2 * 1024 ** 2, split=True
+            )
+            volume.close()
+            self.assertEqual(os.path.getsize(path), 8 * 1024 ** 2)
+            self.assertEqual(os.path.getsize(self.path("shrink.wbf1")), 2 * 1024 ** 2)
+            self.assertFalse(os.path.exists(self.path("shrink.wbf2")))
+        finally:
+            diskio_module.SPLIT_LIMIT = original_limit
+
+    def test_stale_split_parts_removed_on_non_split_create(self) -> None:
+        original_limit = diskio_module.SPLIT_LIMIT
+        diskio_module.SPLIT_LIMIT = 8 * 1024 * 1024
+        try:
+            path = self.path("stale.wbfs")
+            volume = WbfsVolume.create(
+                path, 24 * 1024 ** 2, block_size=2 * 1024 ** 2, split=True
+            )
+            volume.close()
+            self.assertTrue(os.path.exists(self.path("stale.wbf1")))
+            volume = WbfsVolume.create(
+                path, 10 * 1024 ** 2, block_size=2 * 1024 ** 2, split=False
+            )
+            volume.close()
+            self.assertFalse(os.path.exists(self.path("stale.wbf1")))
+            self.assertFalse(os.path.exists(self.path("stale.wbf2")))
+        finally:
+            diskio_module.SPLIT_LIMIT = original_limit
+
+    def test_uppercase_split_extension_opens_split_volume(self) -> None:
+        original_limit = diskio_module.SPLIT_LIMIT
+        diskio_module.SPLIT_LIMIT = 2 * 1024 * 1024
+        try:
+            path = self.path("UPPER.WBFS")
+            volume = WbfsVolume.create(
+                path, 8 * 1024 ** 2, block_size=2 * 1024 ** 2, split=True
+            )
+            volume.close()
+            self.assertTrue(os.path.exists(self.path("UPPER.WBF1")))
+            reopened = WbfsVolume.open(path, read_only=True)
+            try:
+                self.assertIsInstance(reopened.io, SplitFileIO)
+                self.assertEqual(reopened.geometry.total_bytes, 8 * 1024 ** 2)
+            finally:
+                reopened.close()
+        finally:
+            diskio_module.SPLIT_LIMIT = original_limit
+
+    def test_failed_convert_removes_split_parts(self) -> None:
+        original_limit = diskio_module.SPLIT_LIMIT
+        diskio_module.SPLIT_LIMIT = 2 * 1024 * 1024
+        try:
+            iso_path = self.path("gc.iso")
+            make_gc_iso(iso_path, size=0x200000)
+            output = self.path("failed.wbfs")
+            cancel = threading.Event()
+            cancel.set()
+            with IsoSource(iso_path) as source:
+                with self.assertRaises(CancelledError):
+                    source_to_wbfs(
+                        source,
+                        output,
+                        split=True,
+                        mode="all",
+                        cancel=cancel,
+                    )
+            leftovers = [
+                name
+                for name in os.listdir(self.tmp)
+                if name.startswith("failed.wbf")
+            ]
+            self.assertEqual(leftovers, [])
+        finally:
+            diskio_module.SPLIT_LIMIT = original_limit
+
     def test_split_wbfs_volume_roundtrip(self) -> None:
         original_limit = diskio_module.SPLIT_LIMIT
         diskio_module.SPLIT_LIMIT = 2 * 1024 * 1024
@@ -468,6 +636,20 @@ class SplitVolumeTests(TempDirTestCase):
 
 
 class SafetyTests(TempDirTestCase):
+    def test_cli_format_refuses_overwrite_without_force(self) -> None:
+        path = self.path("cli-format.wbfs")
+        self.assertEqual(cli.main(["format", path, "--size", "64M"]), 0)
+        self.assertEqual(cli.main(["format", path, "--size", "64M"]), 1)
+        self.assertEqual(
+            cli.main(["format", path, "--size", "64M", "--block-size", "2M", "--force"]),
+            0,
+        )
+        volume = WbfsVolume.open(path, read_only=True)
+        try:
+            self.assertEqual(volume.geometry.wbfs_sec_sz, 2 * 1024 ** 2)
+        finally:
+            volume.close()
+
     def test_replace_refuses_source_from_same_file(self) -> None:
         iso = self.path("game.iso")
         make_wii_iso(iso)

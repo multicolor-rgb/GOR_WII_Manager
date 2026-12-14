@@ -213,7 +213,7 @@ class SplitFileIO(DiskIO):
                 )
             part_size = min(SPLIT_LIMIT, size - index * SPLIT_LIMIT)
             fd = self._parts[index]
-            if os.fstat(fd).st_size < part_size:
+            if os.fstat(fd).st_size != part_size:
                 os.ftruncate(fd, part_size)
         for index, fd in enumerate(self._parts[needed:], start=needed):
             if fd is not None:
@@ -314,9 +314,24 @@ def fd_size(fd: int) -> int:
         return 0
 
 
+def _is_wbfs_path(path: str) -> bool:
+    return path.lower().endswith(".wbfs")
+
+
+def split_part_paths(base_path: str) -> List[str]:
+    """Return the base path and all possible split-part paths."""
+    paths = [base_path]
+    if _is_wbfs_path(base_path):
+        for index in range(1, MAX_SPLIT_PARTS):
+            paths.append(base_path[:-1] + str(index))
+    return paths
+
+
 def split_paths(base_path: str) -> List[str]:
     """Return existing split parts in order (base file first)."""
     paths = [base_path]
+    if not _is_wbfs_path(base_path):
+        return paths
     for index in range(1, MAX_SPLIT_PARTS):
         candidate = base_path[:-1] + str(index)
         if os.path.exists(candidate):
@@ -327,7 +342,30 @@ def split_paths(base_path: str) -> List[str]:
 
 
 def has_split_parts(base_path: str) -> bool:
-    return os.path.exists(base_path[:-1] + "1")
+    if not _is_wbfs_path(base_path):
+        return False
+    return any(
+        os.path.exists(base_path[:-1] + str(index))
+        for index in range(1, MAX_SPLIT_PARTS)
+    )
+
+
+def remove_split_parts(base_path: str) -> None:
+    """Remove all stale split parts (but leave the base file untouched)."""
+    for path in split_part_paths(base_path)[1:]:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def remove_volume_files(base_path: str) -> None:
+    """Remove a WBFS file together with any split parts."""
+    for path in split_part_paths(base_path):
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
 
 
 def open_volume_io(
@@ -347,13 +385,18 @@ def open_volume_io(
         if use_split:
             return SplitFileIO(path, writable=True, virtual_size=virtual_size)
         io = FileIO(path, writable=True, create=True)
-        io.truncate(virtual_size)
+        try:
+            io.truncate(virtual_size)
+        except BaseException:
+            io.close()
+            raise
+        remove_split_parts(path)
         return io
     if not os.path.exists(path):
         raise WbfsError(f"nie znaleziono: {path}")
     if is_block_device(path):
         return BlockDeviceIO(path, writable=writable)
-    if path.endswith(".wbfs") and has_split_parts(path):
+    if _is_wbfs_path(path) and has_split_parts(path):
         return SplitFileIO(path, writable=writable)
     return FileIO(path, writable=writable)
 

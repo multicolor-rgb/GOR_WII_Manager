@@ -154,12 +154,30 @@ def is_block_device(path: str) -> bool:
 _BAD_CHARS = re.compile(r'[\x00-\x1f<>:"/\\|?*]')
 
 
+def truncate_utf8(text: str, max_bytes: int) -> str:
+    """Trim ``text`` without splitting a multibyte UTF-8 character."""
+    if max_bytes <= 0 or not text:
+        return ""
+    if len(text.encode("utf-8")) <= max_bytes:
+        return text
+    result: list[str] = []
+    used = 0
+    for character in text:
+        size = len(character.encode("utf-8"))
+        if used + size > max_bytes:
+            break
+        result.append(character)
+        used += size
+    return "".join(result)
+
+
 def sanitize_filename(name: str, max_length: int = 120) -> str:
     name = _BAD_CHARS.sub("_", name).strip(" .")
     name = re.sub(r"\s+", " ", name)
     if not name:
         name = "gra"
-    return name[:max_length].rstrip(" .")
+    name = truncate_utf8(name[:max_length], 200).rstrip(" .")
+    return name or "gra"
 
 
 def game_filename(title: str, disc_id: str, extension: str) -> str:

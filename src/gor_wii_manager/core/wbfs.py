@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Iterable
 
 from . import wbfs_layout as layout
-from .diskio import DiskIO, open_volume_io, split_paths
+from .diskio import DiskIO, open_volume_io, remove_volume_files
 from .disc import (
     DiscInfo,
     Reader,
@@ -511,7 +511,6 @@ class WbfsVolume:
                     raise WbfsError(
                         "nie można zastąpić gry, czytając ją z tego samego pliku"
                     )
-            self.remove_game(existing.slot)
 
         if usage is None:
             if isinstance(source, WbfsSource):
@@ -532,18 +531,35 @@ class WbfsVolume:
                 needed.append(index)
         if not needed:
             raise WbfsError("obraz nie zawiera danych do zapisania")
+        if len(needed) > self.geometry.n_wbfs_sec_per_disc:
+            raise WbfsError("gra jest za duża dla tego WBFS")
         if len(needed) > self.free_blocks:
+            if existing is not None:
+                raise WbfsError(
+                    "za mało wolnego miejsca na bezpieczną zamianę gry: potrzeba "
+                    f"{human_size(len(needed) * self.geometry.wbfs_sec_sz)}, "
+                    f"wolne {human_size(self.free_bytes)}; "
+                    "stara gra została zachowana — usuń ją najpierw, aby zwolnić miejsce"
+                )
             raise WbfsError(
                 "za mało miejsca: potrzeba "
                 f"{human_size(len(needed) * self.geometry.wbfs_sec_sz)}, "
                 f"wolne {human_size(self.free_bytes)}"
             )
-        if len(needed) > self.geometry.n_wbfs_sec_per_disc:
-            raise WbfsError("gra jest za duża dla tego WBFS")
 
-        slot = self._find_free_slot()
+        # A replacement is written to fresh blocks while the old game is still
+        # intact.  Only after the copy succeeds do we switch the slot and free
+        # the previous blocks, so a failed or cancelled replace cannot destroy
+        # the existing game.
+        slot = existing.slot if existing is not None else self._find_free_slot()
+        old_slot_raw = self._read_slot(slot) if existing is not None else b""
+        old_header = bytes(self.header)
+        old_bitmap = bytes(self.bitmap)
+        old_used = set(self.used_blocks)
+        old_free_count = self._free_count
+        old_next_block = self._next_block
+        slot_written = False
         wlba = array("H", [0]) * self.geometry.n_wbfs_sec_per_disc
-        allocated: list[int] = []
         total = usage.total_used_bytes or len(needed) * self.geometry.wbfs_sec_sz
         done = 0
         block_size = self.geometry.wbfs_sec_sz
@@ -551,7 +567,6 @@ class WbfsVolume:
             for index in needed:
                 _check_cancel(cancel)
                 block = self._allocate_block()
-                allocated.append(block)
                 wlba[index] = block
                 base = index * sectors_per_block
                 start_sector = base
@@ -589,14 +604,35 @@ class WbfsVolume:
             for index, value in enumerate(wlba):
                 if value:
                     slot_data[0x100 + index * 2:0x102 + index * 2] = write_be16(value)
+            slot_written = True
             self.io.pwrite(self.geometry.slot_byte_offset(slot), bytes(slot_data))
             self._table_set(slot, True)
+            if existing is not None:
+                for block in set(existing.wlba):
+                    if block <= 0:
+                        continue
+                    if block <= self.usable_blocks:
+                        self._release_block(block)
+                    else:
+                        self.used_blocks.discard(block)
             self.save()
         except BaseException:
-            for block in allocated:
-                self._release_block(block)
+            if slot_written:
+                try:
+                    restore = (
+                        old_slot_raw
+                        if existing is not None
+                        else b"\x00" * self.geometry.disc_info_sz
+                    )
+                    self.io.pwrite(self.geometry.slot_byte_offset(slot), restore)
+                except Exception:
+                    pass
+            self.header = bytearray(old_header)
+            self._bitmap = bytearray(old_bitmap)
+            self._used = set(old_used)
+            self._free_count = old_free_count
+            self._next_block = old_next_block
             try:
-                self._table_set(slot, False)
                 self.save()
             except Exception:
                 pass
@@ -610,9 +646,13 @@ class WbfsVolume:
             raise WbfsError("napęd jest otwarty tylko do odczytu")
         raw = self._read_slot(slot)
         entry = self._parse_slot(slot, raw)
-        for block in entry.wlba:
-            if block:
+        for block in set(entry.wlba):
+            if block <= 0:
+                continue
+            if block <= self.usable_blocks:
                 self._release_block(block)
+            else:
+                self.used_blocks.discard(block)
         self.io.pwrite(
             self.geometry.slot_byte_offset(slot), b"\x00" * self.geometry.disc_info_sz
         )
@@ -696,7 +736,13 @@ class WbfsVolume:
                 progress=progress,
                 cancel=cancel,
             )
-        finally:
+        except BaseException:
+            try:
+                target.close()
+            finally:
+                remove_volume_files(destination)
+            raise
+        else:
             target.close()
         return destination
 
@@ -892,11 +938,7 @@ def clone_game_to_file(
         try:
             target.close()
         finally:
-            for part in split_paths(destination):
-                try:
-                    os.unlink(part)
-                except OSError:
-                    pass
+            remove_volume_files(destination)
         raise
     target.close()
     return destination

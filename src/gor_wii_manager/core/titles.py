@@ -19,6 +19,8 @@ USER_AGENT = "gor-wii-manager/0.1 (+linux)"
 
 _LINE = re.compile(r"^\s*([A-Z0-9]{6})\s*=\s*(.+?)\s*$")
 _HEADER_KEYS = {"TITLES", "VERSION"}
+MAX_DOWNLOAD_BYTES = 256 * 1024 * 1024
+MAX_UNCOMPRESSED_BYTES = 256 * 1024 * 1024
 
 
 class TitleDB:
@@ -84,13 +86,21 @@ class TitleDB:
         chunks: list[bytes] = []
         with urllib.request.urlopen(request, timeout=120) as response:
             total = int(response.headers.get("Content-Length") or 0)
+            if total > MAX_DOWNLOAD_BYTES:
+                raise ValueError(
+                    f"baza tytułów jest za duża do pobrania ({total} B)"
+                )
             done = 0
             while True:
                 chunk = response.read(256 * 1024)
                 if not chunk:
                     break
-                chunks.append(chunk)
                 done += len(chunk)
+                if done > MAX_DOWNLOAD_BYTES:
+                    raise ValueError(
+                        "baza tytułów przekracza dozwolony rozmiar pobierania"
+                    )
+                chunks.append(chunk)
                 if progress:
                     progress(done, total or done)
         payload = b"".join(chunks)
@@ -151,6 +161,11 @@ class TitleDB:
                 base = os.path.basename(name).lower()
                 if base not in {"titles.txt", f"titles_{self.language}.txt"}:
                     continue
+                info = archive.getinfo(name)
+                if info.file_size > MAX_UNCOMPRESSED_BYTES:
+                    raise ValueError(
+                        "archiwum bazy tytułów przekracza dozwolony rozmiar"
+                    )
                 data = archive.read(name)
                 target = english if base == "titles.txt" else localized
                 target.update(self._parse_text(data.decode("utf-8", "replace")))
@@ -160,6 +175,11 @@ class TitleDB:
                 )
                 if xml_name is None:
                     raise ValueError("archiwum nie zawiera bazy tytułów")
+                info = archive.getinfo(xml_name)
+                if info.file_size > MAX_UNCOMPRESSED_BYTES:
+                    raise ValueError(
+                        "archiwum bazy tytułów przekracza dozwolony rozmiar"
+                    )
                 with archive.open(xml_name) as handle:
                     english, localized = self._parse_xml(handle, progress)
         return english, localized
@@ -169,8 +189,14 @@ class TitleDB:
         localized: dict[str, str] = {}
         language = self.language.upper()
         processed = 0
-        context = ElementTree.iterparse(handle, events=("end",))
-        for _event, element in context:
+        stack: list[ElementTree.Element] = []
+        context = ElementTree.iterparse(handle, events=("start", "end"))
+        for event, element in context:
+            if event == "start":
+                stack.append(element)
+                continue
+            if stack:
+                stack.pop()
             if element.tag != "game":
                 continue
             disc_id = (element.findtext("id") or "").strip().upper()
@@ -192,6 +218,11 @@ class TitleDB:
                     english[disc_id] = final_english
                 if localized_title:
                     localized[disc_id] = localized_title
-            element.clear()
             processed += 1
+            element.clear()
+            if stack:
+                try:
+                    stack[-1].remove(element)
+                except ValueError:
+                    pass
         return english, localized
